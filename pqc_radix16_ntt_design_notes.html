@@ -1,0 +1,639 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PQC radix-16 NTT — Design notes</title><style>body{margin:0;background:#f5f7fa;color:#203040;font:16px/1.65 system-ui,sans-serif}main{max-width:1050px;margin:32px auto;padding:36px 44px;background:white;border:1px solid #dce3ea;border-radius:12px}h1{font-size:2.2rem;line-height:1.2;color:#163751}h2{margin-top:2.2em;border-bottom:1px solid #dce3ea;padding-bottom:.35em;color:#163751}h3{color:#254e68}table{border-collapse:collapse;width:100%;font-size:.9rem;display:block;overflow-x:auto}th,td{border:1px solid #dce3ea;padding:9px 12px;text-align:left}th{background:#eaf1f7}tr:nth-child(even){background:#f8fafc}pre{background:#172b3a;color:#f1f5f9;padding:18px;border-radius:8px;overflow:auto;line-height:1.5}code{font-family:ui-monospace,monospace;font-size:.9em}p code,li code{background:#edf2f6;padding:2px 4px;border-radius:3px}figure{margin:24px auto;max-width:650px;text-align:center}figure svg{height:auto;max-height:760px}figcaption{font-size:.85rem;color:#607385}a{color:#14648a}@media(max-width:600px){main{margin:0;padding:18px;border:0;border-radius:0}h1{font-size:1.65rem}}@media print{body{background:white}main{margin:0;padding:0;border:0}pre{white-space:pre-wrap}h2{break-after:avoid}figure{break-inside:avoid}}</style></head><body><main><h1>Memory-efficient radix-16 NTT for PQC hardware</h1>
+<p><strong>Architecture exploration note | 17 December 2026</strong><br />
+<strong>Scope:</strong> ML-DSA forward NTT first; ML-KEM, INTT and side-channel countermeasures are follow-on work.<br />
+<strong>Status:</strong> Mathematical decomposition and functional SRAM mapping verified in Python; cycle-accurate pipeline and physical PPA not yet verified.</p>
+<h2>1. Objective and constraints</h2>
+<p>Explore a PQC accelerator competitive with Adams Bridge (ABR), with particular emphasis on area-time efficiency and low SRAM traffic.</p>
+<ul>
+<li>Eight single-port SRAM banks, 32-bit word width per bank.</li>
+<li>One read <strong>or</strong> one write per bank per cycle.</li>
+<li>ML-DSA: N = 256, q = 8,380,417, one coefficient per SRAM word.</li>
+<li>Prefer small local register buffers over full-polynomial register storage.</li>
+<li>Target four coefficients read and four coefficients written per cycle in steady state.</li>
+<li>Keep shuffling compatibility in mind, but defer countermeasure implementation for now.</li>
+<li>Compare designs under equivalent security, SRAM capacity, technology, frequency and workload assumptions.</li>
+</ul>
+<h2>2. Why layer merging matters</h2>
+<p>A 256-point radix-2 NTT contains eight layers and 1,024 butterflies. A conventional memory-based implementation reads and writes every coefficient at every layer. Merging consecutive layers keeps intermediate data in local registers, reducing SRAM accesses.</p>
+<table>
+<thead>
+<tr>
+  <th>Configuration</th>
+  <th>Layer partition</th>
+  <th style="text-align:right">Physical BFUs for 4 coefficients/cycle</th>
+  <th style="text-align:right">Reads</th>
+  <th style="text-align:right">Writes</th>
+  <th style="text-align:right">Ideal memory cycles</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td>Radix-2</td>
+  <td>1+1+1+1+1+1+1+1</td>
+  <td style="text-align:right">2</td>
+  <td style="text-align:right">2,048</td>
+  <td style="text-align:right">2,048</td>
+  <td style="text-align:right">512</td>
+</tr>
+<tr>
+  <td>Radix-4</td>
+  <td>2+2+2+2</td>
+  <td style="text-align:right">4</td>
+  <td style="text-align:right">1,024</td>
+  <td style="text-align:right">1,024</td>
+  <td style="text-align:right">256</td>
+</tr>
+<tr>
+  <td>Radix-8/4</td>
+  <td>3+3+2</td>
+  <td style="text-align:right">6</td>
+  <td style="text-align:right">768</td>
+  <td style="text-align:right">768</td>
+  <td style="text-align:right">192</td>
+</tr>
+<tr>
+  <td>Radix-16</td>
+  <td>4+4</td>
+  <td style="text-align:right">8</td>
+  <td style="text-align:right">512</td>
+  <td style="text-align:right">512</td>
+  <td style="text-align:right">128</td>
+</tr>
+</tbody>
+</table>
+<p>The memory bounds assume four reads and four writes per cycle, no conflicts, no bubbles, and no other clients using SRAM. They exclude pipeline fill/drain. Radix-16 reduces coefficient SRAM traffic by 50% versus radix-4 and 75% versus radix-2.</p>
+<h2>3. Proposed architecture</h2>
+<p>One physical four-lane, four-stage 16-point merged-layer NTT core, reused twice for each 256-point polynomial. Each stage has two fully pipelined radix-2 butterfly units (BFUs), for eight BFUs total. Each BFU must accept one butterfly per cycle.</p>
+<figure><svg width="100%" height="auto"
+ viewBox="0.00 0.00 492.30 613.80" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(14.4 599.4)">
+<title>G</title>
+<!-- A -->
+<g id="node1" class="node">
+<title>A</title>
+<path fill="#edf4fa" stroke="#7895ad" d="M102,-585C102,-585 12,-585 12,-585 6,-585 0,-579 0,-573 0,-573 0,-561 0,-561 0,-555 6,-549 12,-549 12,-549 102,-549 102,-549 108,-549 114,-555 114,-561 114,-561 114,-573 114,-573 114,-579 108,-585 102,-585"/>
+<text text-anchor="middle" x="57" y="-564.2" font-family="Arial" font-size="11.00">SRAM A: banks 0–3</text>
+</g>
+<!-- R -->
+<g id="node3" class="node">
+<title>R</title>
+<path fill="#edf4fa" stroke="#7895ad" d="M200,-524C200,-524 50,-524 50,-524 44,-524 38,-518 38,-512 38,-512 38,-500 38,-500 38,-494 44,-488 50,-488 50,-488 200,-488 200,-488 206,-488 212,-494 212,-500 212,-500 212,-512 212,-512 212,-518 206,-524 200,-524"/>
+<text text-anchor="middle" x="125" y="-503.2" font-family="Arial" font-size="11.00">Bank routing / address generator</text>
+</g>
+<!-- A&#45;&gt;R -->
+<g id="edge1" class="edge">
+<title>A&#45;&gt;R</title>
+<path fill="none" stroke="#657b8c" d="M76.67,-548.93C83.1,-543.36 90.36,-537.05 97.27,-531.06"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="99.88,-533.43 105.14,-524.23 95.29,-528.14 99.88,-533.43"/>
+</g>
+<!-- B -->
+<g id="node2" class="node">
+<title>B</title>
+<path fill="#edf4fa" stroke="#7895ad" d="M239.5,-585C239.5,-585 148.5,-585 148.5,-585 142.5,-585 136.5,-579 136.5,-573 136.5,-573 136.5,-561 136.5,-561 136.5,-555 142.5,-549 148.5,-549 148.5,-549 239.5,-549 239.5,-549 245.5,-549 251.5,-555 251.5,-561 251.5,-561 251.5,-573 251.5,-573 251.5,-579 245.5,-585 239.5,-585"/>
+<text text-anchor="middle" x="194" y="-564.2" font-family="Arial" font-size="11.00">SRAM B: banks 4–7</text>
+</g>
+<!-- B&#45;&gt;R -->
+<g id="edge2" class="edge">
+<title>B&#45;&gt;R</title>
+<path fill="none" stroke="#657b8c" d="M174.04,-548.93C167.52,-543.36 160.15,-537.05 153.14,-531.06"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="155.03,-528.07 145.15,-524.23 150.48,-533.39 155.03,-528.07"/>
+</g>
+<!-- S0 -->
+<g id="node4" class="node">
+<title>S0</title>
+<path fill="#edf4fa" stroke="#7895ad" d="M208.5,-463C208.5,-463 135.5,-463 135.5,-463 129.5,-463 123.5,-457 123.5,-451 123.5,-451 123.5,-439 123.5,-439 123.5,-433 129.5,-427 135.5,-427 135.5,-427 208.5,-427 208.5,-427 214.5,-427 220.5,-433 220.5,-439 220.5,-439 220.5,-451 220.5,-451 220.5,-457 214.5,-463 208.5,-463"/>
+<text text-anchor="middle" x="172" y="-442.2" font-family="Arial" font-size="11.00">Stage 0: 2 BFUs</text>
+</g>
+<!-- R&#45;&gt;S0 -->
+<g id="edge3" class="edge">
+<title>R&#45;&gt;S0</title>
+<path fill="none" stroke="#657b8c" d="M138.59,-487.93C142.75,-482.72 147.41,-476.87 151.9,-471.24"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="154.78,-473.23 158.27,-463.23 149.31,-468.87 154.78,-473.23"/>
+</g>
+<!-- P0 -->
+<g id="node8" class="node">
+<title>P0</title>
+<path fill="#fff4db" stroke="#7895ad" d="M210.5,-402C210.5,-402 133.5,-402 133.5,-402 127.5,-402 121.5,-396 121.5,-390 121.5,-390 121.5,-378 121.5,-378 121.5,-372 127.5,-366 133.5,-366 133.5,-366 210.5,-366 210.5,-366 216.5,-366 222.5,-372 222.5,-378 222.5,-378 222.5,-390 222.5,-390 222.5,-396 216.5,-402 210.5,-402"/>
+<text text-anchor="middle" x="172" y="-381.2" font-family="Arial" font-size="11.00">Lane permutation</text>
+</g>
+<!-- S0&#45;&gt;P0 -->
+<g id="edge4" class="edge">
+<title>S0&#45;&gt;P0</title>
+<path fill="none" stroke="#657b8c" d="M172,-426.93C172,-422.45 172,-417.49 172,-412.61"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="175.5,-412.23 172,-402.23 168.5,-412.23 175.5,-412.23"/>
+</g>
+<!-- S1 -->
+<g id="node5" class="node">
+<title>S1</title>
+<path fill="#edf4fa" stroke="#7895ad" d="M222.5,-341C222.5,-341 149.5,-341 149.5,-341 143.5,-341 137.5,-335 137.5,-329 137.5,-329 137.5,-317 137.5,-317 137.5,-311 143.5,-305 149.5,-305 149.5,-305 222.5,-305 222.5,-305 228.5,-305 234.5,-311 234.5,-317 234.5,-317 234.5,-329 234.5,-329 234.5,-335 228.5,-341 222.5,-341"/>
+<text text-anchor="middle" x="186" y="-320.2" font-family="Arial" font-size="11.00">Stage 1: 2 BFUs</text>
+</g>
+<!-- P1 -->
+<g id="node9" class="node">
+<title>P1</title>
+<path fill="#fff4db" stroke="#7895ad" d="M257.5,-280C257.5,-280 114.5,-280 114.5,-280 108.5,-280 102.5,-274 102.5,-268 102.5,-268 102.5,-256 102.5,-256 102.5,-250 108.5,-244 114.5,-244 114.5,-244 257.5,-244 257.5,-244 263.5,-244 269.5,-250 269.5,-256 269.5,-256 269.5,-268 269.5,-268 269.5,-274 263.5,-280 257.5,-280"/>
+<text text-anchor="middle" x="186" y="-259.2" font-family="Arial" font-size="11.00">Cross&#45;cycle commutator / delay</text>
+</g>
+<!-- S1&#45;&gt;P1 -->
+<g id="edge6" class="edge">
+<title>S1&#45;&gt;P1</title>
+<path fill="none" stroke="#657b8c" d="M186,-304.93C186,-300.45 186,-295.49 186,-290.61"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="189.5,-290.23 186,-280.23 182.5,-290.23 189.5,-290.23"/>
+</g>
+<!-- S2 -->
+<g id="node6" class="node">
+<title>S2</title>
+<path fill="#edf4fa" stroke="#7895ad" d="M268.5,-219C268.5,-219 195.5,-219 195.5,-219 189.5,-219 183.5,-213 183.5,-207 183.5,-207 183.5,-195 183.5,-195 183.5,-189 189.5,-183 195.5,-183 195.5,-183 268.5,-183 268.5,-183 274.5,-183 280.5,-189 280.5,-195 280.5,-195 280.5,-207 280.5,-207 280.5,-213 274.5,-219 268.5,-219"/>
+<text text-anchor="middle" x="232" y="-198.2" font-family="Arial" font-size="11.00">Stage 2: 2 BFUs</text>
+</g>
+<!-- P2 -->
+<g id="node10" class="node">
+<title>P2</title>
+<path fill="#fff4db" stroke="#7895ad" d="M303.5,-158C303.5,-158 160.5,-158 160.5,-158 154.5,-158 148.5,-152 148.5,-146 148.5,-146 148.5,-134 148.5,-134 148.5,-128 154.5,-122 160.5,-122 160.5,-122 303.5,-122 303.5,-122 309.5,-122 315.5,-128 315.5,-134 315.5,-134 315.5,-146 315.5,-146 315.5,-152 309.5,-158 303.5,-158"/>
+<text text-anchor="middle" x="232" y="-137.2" font-family="Arial" font-size="11.00">Cross&#45;cycle commutator / delay</text>
+</g>
+<!-- S2&#45;&gt;P2 -->
+<g id="edge8" class="edge">
+<title>S2&#45;&gt;P2</title>
+<path fill="none" stroke="#657b8c" d="M232,-182.93C232,-178.45 232,-173.49 232,-168.61"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="235.5,-168.23 232,-158.23 228.5,-168.23 235.5,-168.23"/>
+</g>
+<!-- S3 -->
+<g id="node7" class="node">
+<title>S3</title>
+<path fill="#edf4fa" stroke="#7895ad" d="M285.5,-97C285.5,-97 212.5,-97 212.5,-97 206.5,-97 200.5,-91 200.5,-85 200.5,-85 200.5,-73 200.5,-73 200.5,-67 206.5,-61 212.5,-61 212.5,-61 285.5,-61 285.5,-61 291.5,-61 297.5,-67 297.5,-73 297.5,-73 297.5,-85 297.5,-85 297.5,-91 291.5,-97 285.5,-97"/>
+<text text-anchor="middle" x="249" y="-76.2" font-family="Arial" font-size="11.00">Stage 3: 2 BFUs</text>
+</g>
+<!-- W -->
+<g id="node11" class="node">
+<title>W</title>
+<path fill="#edf4fa" stroke="#7895ad" d="M320.5,-36C320.5,-36 177.5,-36 177.5,-36 171.5,-36 165.5,-30 165.5,-24 165.5,-24 165.5,-12 165.5,-12 165.5,-6 171.5,0 177.5,0 177.5,0 320.5,0 320.5,0 326.5,0 332.5,-6 332.5,-12 332.5,-12 332.5,-24 332.5,-24 332.5,-30 326.5,-36 320.5,-36"/>
+<text text-anchor="middle" x="249" y="-15.2" font-family="Arial" font-size="11.00">Output alignment / bank routing</text>
+</g>
+<!-- S3&#45;&gt;W -->
+<g id="edge10" class="edge">
+<title>S3&#45;&gt;W</title>
+<path fill="none" stroke="#657b8c" d="M249,-60.93C249,-56.45 249,-51.49 249,-46.61"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="252.5,-46.23 249,-36.23 245.5,-46.23 252.5,-46.23"/>
+</g>
+<!-- P0&#45;&gt;S1 -->
+<g id="edge5" class="edge">
+<title>P0&#45;&gt;S1</title>
+<path fill="none" stroke="#657b8c" d="M176.05,-365.93C177.14,-361.33 178.35,-356.22 179.54,-351.21"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="183.01,-351.77 181.91,-341.23 176.2,-350.15 183.01,-351.77"/>
+</g>
+<!-- P1&#45;&gt;S2 -->
+<g id="edge7" class="edge">
+<title>P1&#45;&gt;S2</title>
+<path fill="none" stroke="#657b8c" d="M199.31,-243.93C203.37,-238.72 207.93,-232.87 212.32,-227.24"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="215.18,-229.27 218.57,-219.23 209.66,-224.97 215.18,-229.27"/>
+</g>
+<!-- P2&#45;&gt;S3 -->
+<g id="edge9" class="edge">
+<title>P2&#45;&gt;S3</title>
+<path fill="none" stroke="#657b8c" d="M236.92,-121.93C238.24,-117.33 239.71,-112.22 241.16,-107.21"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="244.63,-107.81 244.04,-97.23 237.9,-105.87 244.63,-107.81"/>
+</g>
+<!-- W&#45;&gt;A -->
+<g id="edge11" class="edge">
+<title>W&#45;&gt;A</title>
+<path fill="none" stroke="#657b8c" d="M281.12,-36.19C290.94,-42.81 300.99,-51.17 308,-61 324.41,-84.01 321.96,-94.02 326,-122 339.19,-213.27 289.07,-459.66 223,-524 222.52,-524.47 170.1,-537.69 124.3,-549.17"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="123.2,-545.84 114.35,-551.66 124.9,-552.63 123.2,-545.84"/>
+</g>
+<!-- W&#45;&gt;B -->
+<g id="edge12" class="edge">
+<title>W&#45;&gt;B</title>
+<path fill="none" stroke="#657b8c" d="M323.84,-36.12C336.51,-42.09 348.35,-50.15 357,-61 383.99,-94.85 371.87,-115.1 366,-158 343.11,-325.43 365.19,-389.41 263,-524 257.33,-531.46 249.92,-537.89 242.06,-543.32"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="239.98,-540.49 233.42,-548.81 243.74,-546.4 239.98,-540.49"/>
+</g>
+<!-- T -->
+<g id="node12" class="node">
+<title>T</title>
+<path fill="#edf4fa" stroke="#7895ad" d="M451.5,-524C451.5,-524 338.5,-524 338.5,-524 332.5,-524 326.5,-518 326.5,-512 326.5,-512 326.5,-500 326.5,-500 326.5,-494 332.5,-488 338.5,-488 338.5,-488 451.5,-488 451.5,-488 457.5,-488 463.5,-494 463.5,-500 463.5,-500 463.5,-512 463.5,-512 463.5,-518 457.5,-524 451.5,-524"/>
+<text text-anchor="middle" x="395" y="-503.2" font-family="Arial" font-size="11.00">Twiddle ROM / generator</text>
+</g>
+<!-- T&#45;&gt;S0 -->
+<g id="edge13" class="edge">
+<title>T&#45;&gt;S0</title>
+<path fill="none" stroke="#657b8c" d="M330.5,-487.93C298.93,-479.58 261.2,-469.6 230.48,-461.47"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="231.33,-458.08 220.77,-458.9 229.54,-464.84 231.33,-458.08"/>
+</g>
+<!-- T&#45;&gt;S1 -->
+<g id="edge14" class="edge">
+<title>T&#45;&gt;S1</title>
+<path fill="none" stroke="#657b8c" d="M375.34,-487.97C337.92,-455.56 256.37,-384.95 213.54,-347.85"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="215.61,-345.02 205.76,-341.11 211.03,-350.31 215.61,-345.02"/>
+</g>
+<!-- T&#45;&gt;S2 -->
+<g id="edge15" class="edge">
+<title>T&#45;&gt;S2</title>
+<path fill="none" stroke="#657b8c" d="M395,-487.91C395,-464.64 395,-421.67 395,-385 395,-385 395,-385 395,-322 395,-268.41 337.16,-236.09 290.39,-218.71"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="291.5,-215.39 280.91,-215.33 289.15,-221.98 291.5,-215.39"/>
+</g>
+<!-- T&#45;&gt;S3 -->
+<g id="edge16" class="edge">
+<title>T&#45;&gt;S3</title>
+<path fill="none" stroke="#657b8c" d="M406.14,-487.9C419.75,-465.31 441,-423.82 441,-385 441,-385 441,-385 441,-200 441,-136.4 364.32,-105.26 307.87,-90.96"/>
+<polygon fill="#657b8c" stroke="#657b8c" points="308.49,-87.5 297.95,-88.56 306.84,-94.31 308.49,-87.5"/>
+</g>
+</g>
+</svg>
+<figcaption>Four-stage reusable NTT datapath</figcaption></figure>
+<p>The diagram shows selectable source/destination paths, not simultaneous access to both groups for each operation. Pass 1 reads A and writes B; pass 2 reads B and writes A. Wait for all pass-1 writebacks before pass 2 in the initial design.</p>
+<p>A 16-lane fully parallel core would use 32 BFUs and accept a group every cycle, but the specified SRAM cannot sustain that input bandwidth. The four-lane core is the preferred performance-oriented candidate.</p>
+<h2>4. Mathematical algorithm</h2>
+<p>Use the ML-DSA Cooley–Tukey forward butterfly, following FIPS 204 Algorithm 41. This is a decomposition of the original butterfly graph, <strong>not</strong> two ordinary fixed-twiddle 16-point transforms.</p>
+<pre><code class="language-text">q = 8380417
+zeta = 1753
+Z[k] = zeta^BitRev8(k) mod q
+
+CT(a,b,z):
+    t = b*z mod q
+    return (a+t) mod q, (a-t) mod q
+</code></pre>
+<p>Represent index <code>i = 16*r + c</code>, with <code>r,c</code> from 0 to 15.</p>
+<ul>
+<li>Pass 1 (global layers 0–3): 16 column groups; distances 128, 64, 32, 16. Group <code>g</code> contains indices <code>16*j+g</code>.</li>
+<li>Pass 2 (global layers 4–7): 16 row groups; distances 8, 4, 2, 1. Group <code>g</code> contains indices <code>16*g+j</code>.</li>
+</ul>
+<p>Within a pass, groups are independent. Every butterfly is performed exactly once, and no extra twiddle multiplication or final bit reversal is required to match the reference ordering.</p>
+<h3>Golden reference and proposed algorithm (Python)</h3>
+<pre><code class="language-python">Q = 8380417
+N = 256
+
+def rev(x, n):
+    return int(f'{x:0{n}b}'[::-1], 2)
+
+Z = [pow(1753, rev(k, 8), Q) for k in range(N)]
+
+def ntt_reference(a):
+    a = list(a)
+    k = 0
+    d = 128
+    while d:
+        for start in range(0, N, 2*d):
+            k += 1
+            for j in range(start, start+d):
+                u = a[j]
+                t = Z[k]*a[j+d] % Q
+                a[j] = (u+t) % Q
+                a[j+d] = (u-t) % Q
+        d //= 2
+    return a
+
+def ntt16(x, base):
+    x = list(x)
+    for s in range(4):
+        d = 8 &gt;&gt; s
+        for g in range(1 &lt;&lt; s):
+            z = Z[(base &lt;&lt; s)+g]
+            for j in range(2*d*g, 2*d*g+d):
+                u = x[j]
+                t = z*x[j+d] % Q
+                x[j] = (u+t) % Q
+                x[j+d] = (u-t) % Q
+    return x
+
+def ntt256_radix16(a):
+    a = list(a)
+    b = [0]*256
+    for g in range(16):
+        y = ntt16([a[16*j+g] for j in range(16)], 1)
+        for j in range(16):
+            b[16*j+g] = y[j]
+    for g in range(16):
+        y = ntt16([b[16*g+j] for j in range(16)], 16+g)
+        for j in range(16):
+            a[16*g+j] = y[j]
+    return a
+</code></pre>
+<h3>Twiddle schedule</h3>
+<table>
+<thead>
+<tr>
+  <th>Core stage</th>
+  <th>Pass 1 indices</th>
+  <th>Pass 2 indices for group g</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td>0</td>
+  <td>1</td>
+  <td>16+g</td>
+</tr>
+<tr>
+  <td>1</td>
+  <td>2–3</td>
+  <td>32+2g through 33+2g</td>
+</tr>
+<tr>
+  <td>2</td>
+  <td>4–7</td>
+  <td>64+4g through 67+4g</td>
+</tr>
+<tr>
+  <td>3</td>
+  <td>8–15</td>
+  <td>128+8g through 135+8g</td>
+</tr>
+</tbody>
+</table>
+<p>Pass 1 uses identical twiddle sets for every group. Pass 2 varies by group. Carry the group metadata and valid bits through the pipeline; twiddle selection must follow the actual scheduled butterflies. A fully active eight-BFU datapath can consume eight twiddle operands per cycle, though repeated factors may reduce the number of distinct ROM reads. The ROM ports, replication and local prefetch need investigation.</p>
+<h2>5. SRAM organization and addressing</h2>
+<p>For logical index <code>i[7:0]</code>:</p>
+<pre><code class="language-systemverilog">bank = idx[7:6] ^ idx[3:2];
+addr = idx[5:0];
+</code></pre>
+<p>The mapping is bijective: the low six bits are stored in the address, and the high two bits can be recovered from the bank XOR address bits [3:2]. Each four-bank group holds 256 words. Minimum NTT ping-pong capacity is 8 banks × 64 words × 32 bits = 16,384 bits = 2 KiB. This is not the capacity requirement of the entire PQC IP.</p>
+<h3>Four-lane input order</h3>
+<table>
+<thead>
+<tr>
+  <th>Cycle within group</th>
+  <th style="text-align:right">Lane 0</th>
+  <th style="text-align:right">Lane 1</th>
+  <th style="text-align:right">Lane 2</th>
+  <th style="text-align:right">Lane 3</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td>0</td>
+  <td style="text-align:right">0</td>
+  <td style="text-align:right">8</td>
+  <td style="text-align:right">4</td>
+  <td style="text-align:right">12</td>
+</tr>
+<tr>
+  <td>1</td>
+  <td style="text-align:right">2</td>
+  <td style="text-align:right">10</td>
+  <td style="text-align:right">6</td>
+  <td style="text-align:right">14</td>
+</tr>
+<tr>
+  <td>2</td>
+  <td style="text-align:right">1</td>
+  <td style="text-align:right">9</td>
+  <td style="text-align:right">5</td>
+  <td style="text-align:right">13</td>
+</tr>
+<tr>
+  <td>3</td>
+  <td style="text-align:right">3</td>
+  <td style="text-align:right">11</td>
+  <td style="text-align:right">7</td>
+  <td style="text-align:right">15</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-systemverilog">local_idx = bit_reverse4({cycle[1:0], lane[1:0]});
+idx = pass ? {group, local_idx} : {local_idx, group};
+bank = idx[7:6] ^ idx[3:2];
+addr = idx[5:0];
+read_bank  = 4*pass + bank;
+write_bank = 4*(1-pass) + bank;
+</code></pre>
+<p>This fixed mapping yields four distinct banks per input batch in both passes. It also supports conflict-free writes <strong>if</strong> results are emitted in the specified four-lane batches. A functional model verifies this batching; the actual pipeline output order and any required output commutator remain to be established. No physical matrix transpose is necessary for the functional algorithm.</p>
+<h2>6. Pipeline scheduling and cycle count</h2>
+<p>Each 16-point NTT group contains 32 butterflies (8 per layer × 4 layers). Thus 1,024/32 = <strong>32 logical 16-point operations</strong>, not 32 physical NTT cores.</p>
+<p>For four lanes, the group initiation interval is ideally 16/4 = 4 cycles. Each pass launches 16 groups at cycles 0, 4, 8, …, 60. With overlap, the arithmetic pipeline processes different groups concurrently.</p>
+<pre><code class="language-text">Total ideal input-stream cycles = 2 × 16 groups × 4 cycles = 128
+Total latency = 128 + L_pass1 + L_pass2
+Example: 4 stages × 3 BFU latency + 8 other overhead = 20 cycles/pass
+Example total = 128 + 2 × 20 = 168 cycles
+</code></pre>
+<p>Target 160–180 cycles; sub-256 cycles requires combined overhead below 128 cycles (or less than 64 cycles per pass if symmetric). These are analytical targets, not measured latency. The BFU latency example assumes initiation interval 1 and no intermediate stalls.</p>
+<table>
+<thead>
+<tr>
+  <th style="text-align:right">Physical BFUs</th>
+  <th style="text-align:right">Arithmetic lower bound (ceil(1024/BFU))</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td style="text-align:right">2</td>
+  <td style="text-align:right">512</td>
+</tr>
+<tr>
+  <td style="text-align:right">4</td>
+  <td style="text-align:right">256</td>
+</tr>
+<tr>
+  <td style="text-align:right">5</td>
+  <td style="text-align:right">205</td>
+</tr>
+<tr>
+  <td style="text-align:right">6</td>
+  <td style="text-align:right">171</td>
+</tr>
+<tr>
+  <td style="text-align:right">8</td>
+  <td style="text-align:right">128</td>
+</tr>
+<tr>
+  <td style="text-align:right">16</td>
+  <td style="text-align:right">64 (memory bound for proposed two-pass schedule is 128)</td>
+</tr>
+</tbody>
+</table>
+<p>Four ordinary BFUs cannot achieve less than 256 cycles even with perfect arithmetic utilization. A folded four-BFU radix-16 design could reduce SRAM traffic, but not reach the eight-BFU latency target. Its actual schedule and power benefits need measurement.</p>
+<h2>7. Register and area estimates</h2>
+<p>Input scheduling makes stage 0 (distance 8) and stage 1 (distance 4) operate on same-cycle lanes. Stage 2 (distance 2) requires cross-cycle alignment across adjacent input batches; stage 3 (distance 1) requires alignment across batches separated by two cycles in the original input order. The actual schedule after the first commutator must be designed explicitly.</p>
+<p>Dependency storage intuition: 4 + 8 = 12 coefficients, or 384 bits at 32 bits each. This is not a proven minimum for a continuous pipeline. Account separately for ping-pong delay storage, output reordering, valid/group metadata, twiddle registers, and arithmetic pipeline registers.</p>
+<table>
+<thead>
+<tr>
+  <th>Item</th>
+  <th style="text-align:right">Illustrative extra coefficient buffer budget</th>
+  <th style="text-align:right">DFF area at 6 GE/bit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td>Radix-4</td>
+  <td style="text-align:right">256 bits</td>
+  <td style="text-align:right">1.54 kGE</td>
+</tr>
+<tr>
+  <td>Radix-8</td>
+  <td style="text-align:right">512–768 bits</td>
+  <td style="text-align:right">3.07–4.61 kGE</td>
+</tr>
+<tr>
+  <td>Radix-16</td>
+  <td style="text-align:right">768–1,536 bits</td>
+  <td style="text-align:right">4.61–9.22 kGE</td>
+</tr>
+<tr>
+  <td>Full polynomial register buffer</td>
+  <td style="text-align:right">8,192 bits</td>
+  <td style="text-align:right">49.15 kGE</td>
+</tr>
+</tbody>
+</table>
+<p>The target is no more than approximately 1.5 Kbits of additional coefficient buffering for radix-16. A 24-bit register instead of 32 bits saves 25% where modular reduction bounds permit; lazy reduction and signed intermediates need a separate width analysis.</p>
+<p>An illustrative fully pipelined BFU area of 10 kGE (including arithmetic pipeline registers), not a synthesized result, gives:</p>
+<table>
+<thead>
+<tr>
+  <th>Candidate</th>
+  <th style="text-align:right">BFUs</th>
+  <th style="text-align:right">Extra buffering</th>
+  <th style="text-align:right">Datapath subtotal</th>
+  <th style="text-align:right">Ideal cycles</th>
+  <th style="text-align:right">Practical target</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td>Radix-4</td>
+  <td style="text-align:right">4</td>
+  <td style="text-align:right">256 bits</td>
+  <td style="text-align:right">41.5 kGE</td>
+  <td style="text-align:right">256</td>
+  <td style="text-align:right">280–312</td>
+</tr>
+<tr>
+  <td>Radix-8/4</td>
+  <td style="text-align:right">6</td>
+  <td style="text-align:right">768 bits</td>
+  <td style="text-align:right">64.6 kGE</td>
+  <td style="text-align:right">192</td>
+  <td style="text-align:right">220–250</td>
+</tr>
+<tr>
+  <td>Radix-16</td>
+  <td style="text-align:right">8</td>
+  <td style="text-align:right">1,536 bits</td>
+  <td style="text-align:right">89.2 kGE</td>
+  <td style="text-align:right">128</td>
+  <td style="text-align:right">160–180</td>
+</tr>
+</tbody>
+</table>
+<p>Excludes SRAM, muxes, routing, control, clocking, twiddle storage and other IP blocks. A generic 6–8 GE/bit DFF assumption is for rough modeling only. Use target standard-cell synthesis and SRAM compiler data for physical PPA. The additional modular multipliers may dominate the incremental logic area. Reusing BFUs for PWM/MAC or other polynomial arithmetic may improve overall utilization.</p>
+<h2>8. Adams Bridge comparison and full-IP implications</h2>
+<p>Working discussion baseline: 312 cycles per ML-DSA NTT, two merged layers, four BFUs and four coefficients/cycle. At 168 cycles, the proposed core would be 1.86× faster in cycle count. The baseline and previously discussed ABR 3.0 full-operation numbers are version-dependent and have not been independently rechecked for this note; confirm exact configuration before using in a formal benchmark.</p>
+<table>
+<thead>
+<tr>
+  <th>ML-DSA-87 operation</th>
+  <th style="text-align:right">Discussed ABR 3.0 unprotected cycles</th>
+  <th style="text-align:right">Protected cycles</th>
+  <th style="text-align:right">Illustrative design target (unprotected)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td>Key generation</td>
+  <td style="text-align:right">15,199</td>
+  <td style="text-align:right">17,428</td>
+  <td style="text-align:right">&lt;12,000</td>
+</tr>
+<tr>
+  <td>Signing (1 round)</td>
+  <td style="text-align:right">35,012</td>
+  <td style="text-align:right">38,036</td>
+  <td style="text-align:right">&lt;28,000</td>
+</tr>
+<tr>
+  <td>Signing (4 rounds)</td>
+  <td style="text-align:right">115,093</td>
+  <td style="text-align:right">126,937</td>
+  <td style="text-align:right">—</td>
+</tr>
+<tr>
+  <td>Verification</td>
+  <td style="text-align:right">18,252</td>
+  <td style="text-align:right">18,252</td>
+  <td style="text-align:right">&lt;14,500</td>
+</tr>
+</tbody>
+</table>
+<p>These targets are aspirational, not derived full-operation simulation results. Host transfers and security configuration must be matched. A previously discussed 5 nm ABR area figure (0.0459 mm², roughly 73% SRAM, core masking configuration excluding SHA-3 masking) is also a provisional reference, not a directly comparable synthesis result.</p>
+<p>Amdahl model: <code>T_new/T_old = 1 - f + f*(168/312)</code>, where <code>f</code> is the non-overlapped NTT fraction of old total latency. At equal frequency:</p>
+<table>
+<thead>
+<tr>
+  <th style="text-align:right">NTT fraction</th>
+  <th style="text-align:right">Overall latency reduction</th>
+  <th style="text-align:right">Maximum total area increase for equal area-time</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td style="text-align:right">20%</td>
+  <td style="text-align:right">9.2%</td>
+  <td style="text-align:right">10.2%</td>
+</tr>
+<tr>
+  <td style="text-align:right">30%</td>
+  <td style="text-align:right">13.8%</td>
+  <td style="text-align:right">16.1%</td>
+</tr>
+<tr>
+  <td style="text-align:right">40%</td>
+  <td style="text-align:right">18.5%</td>
+  <td style="text-align:right">22.6%</td>
+</tr>
+<tr>
+  <td style="text-align:right">50%</td>
+  <td style="text-align:right">23.1%</td>
+  <td style="text-align:right">30.0%</td>
+</tr>
+<tr>
+  <td style="text-align:right">60%</td>
+  <td style="text-align:right">27.7%</td>
+  <td style="text-align:right">38.3%</td>
+</tr>
+</tbody>
+</table>
+<p>For actual time comparison use cycles/Fmax. Faster NTT alone does not guarantee faster or more area-efficient PQC. Also investigate sampler/Keccak overlap, fused sampling–PWM–MAC, local accumulators, packing/encoding, bank contention and controller scheduling. ML-DSA-87 matrix-vector multiplication contains 56 polynomial products; streaming sampled matrix coefficients in the NTT domain can avoid intermediate SRAM traffic when dependencies permit.</p>
+<h2>9. Future ML-KEM and side-channel support</h2>
+<p>ML-KEM has a 12-bit modulus and seven NTT layers. Packing two 16-bit coefficients per SRAM word can provide eight coefficients read and eight written per cycle, provided the arithmetic supports matching SIMD throughput. A 3+2+2 layer partition would have a 96-cycle ideal memory bound; a four-layer-plus-three-layer partition may also be explored. ML-KEM's incomplete NTT and base multiplication require separate verification; the ML-DSA algorithm is not directly reusable without changes.</p>
+<p>Shuffling is deferred, not discarded:</p>
+<ul>
+<li>Shuffle the 16 independent groups within each pass without changing the local dependency schedule.</li>
+<li>Preserve group ID through address generation, twiddle selection and output writeback. Keep the pass completion barrier.</li>
+<li>Keep configurable group-index indirection and optional lane routing in mind from the start.</li>
+<li>A 16-entry, 4-bit permutation table requires 64 bits; illustrative total metadata/control storage was 164–260 bits (excluding permutation generation and secure RNG).</li>
+<li>Within-group spatial shuffling may be explored later, but only for legal independent operations with matching operands, twiddles and destinations.</li>
+<li>Group shuffling alone does not establish side-channel resistance. Random permutations must be generated appropriately; equivalent masking, randomness bandwidth, share storage and leakage testing are separate considerations.</li>
+</ul>
+<h2>10. Verification results</h2>
+<p>The companion <code>verify_radix16_ntt.py</code> was executed again while preparing this note. All checks passed:</p>
+<pre><code class="language-text">basis 256 PASS (intermediate and final)
+edge 5 PASS (intermediate and final)
+random 1000 PASS (intermediate and final)
+direct polynomial evaluation: 10 PASS
+bank mapping: 256 unique locations; 128 read and 128 write batches per NTT, all conflict-free
+ramp output first 8: [8023823, 4949942, 5503697, 7227518, 4077164, 903461, 2287113, 3389395]
+</code></pre>
+<p>The 1,261 polynomials were compared at the four-layer pass boundary and final output. This includes all 256 basis vectors, establishing equivalence of the two linear transforms under exact modular arithmetic. Ten random inputs also matched independent polynomial evaluation:</p>
+<p><code>out[k] = sum(a[j] * zeta^((2*BitRev8(k)+1)*j), j=0..255) mod q</code>.</p>
+<p><strong>Correction to earlier conversation:</strong> ramp output index 5 is 903,461, not 9,034,661. The companion script's output is authoritative.</p>
+<p>Run the tests with <code>python verify_radix16_ntt.py</code> (standard Python, no external dependencies).</p>
+<h2>11. Next steps / acceptance criteria</h2>
+<ul>
+<li>[x] Verify mathematical forward NTT against conventional radix-2 and independent evaluation.</li>
+<li>[x] Verify fixed SRAM address mapping and prescribed read/write batches.</li>
+<li>[ ] Build cycle-accurate four-lane model with explicit stage commutators, valid tags, twiddle indices and BFU latency.</li>
+<li>[ ] Prove sustained group II = 4, no data hazards, no simultaneous read/write to the same single-port bank, no output bank collisions, and complete pass barrier.</li>
+<li>[ ] Count exact local coefficient registers and all metadata; target ≤1,536 extra coefficient bits.</li>
+<li>[ ] Verify every output against the golden model with actual pipeline scheduling; add stalls/reset handling if required.</li>
+<li>[ ] Add INTT and validate Montgomery representation, lazy reduction and coefficient bounds.</li>
+<li>[ ] Synthesize 4-, 6- and 8-BFU candidates with the same technology and SRAM assumptions; measure area, Fmax, power and energy/NTT.</li>
+<li>[ ] Integrate sampler, Keccak and polynomial MAC; measure full ML-DSA/ML-KEM operation latency and bank utilization.</li>
+<li>[ ] Revisit shuffling and masking after the baseline is established, while preserving the design hooks.</li>
+</ul>
+<p><strong>Decision:</strong> Proceed with a proof of concept for the four-lane radix-16 architecture, but retain radix-4, radix-8 and folded variants as PPA comparison points. The most important unresolved issue is the continuous commutator schedule, not the mathematical decomposition.</p>
+<h2>References for follow-up</h2>
+<ul>
+<li>NIST FIPS 204, ML-DSA, Algorithm 41: https://doi.org/10.6028/NIST.FIPS.204</li>
+<li>NIST FIPS 203, ML-KEM: https://doi.org/10.6028/NIST.FIPS.203</li>
+<li>Adams Bridge hardware repository: https://github.com/chipsalliance/adams-bridge (confirm benchmark revision and documentation before formal comparison).</li>
+</ul>
+</main></body></html>
